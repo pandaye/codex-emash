@@ -2,6 +2,7 @@
 
 import json
 import sys
+import time
 from pathlib import Path
 
 
@@ -12,6 +13,16 @@ MODE_OPTION = {
         {"value": "read-only", "name": "Read Only"},
         {"value": "workspace-write", "name": "Workspace Write"},
     ]}],
+}
+MODEL_OPTION = {
+    "id": "model", "name": "Model", "category": "model", "type": "select",
+    "currentValue": "test-model",
+    "options": [{"value": "test-model", "name": "Test GPT"}],
+}
+EFFORT_OPTION = {
+    "id": "reasoning_effort", "name": "Reasoning effort",
+    "category": "thought_level", "type": "select", "currentValue": "medium",
+    "options": [{"value": "medium", "name": "Medium"}, {"value": "high", "name": "High"}],
 }
 
 
@@ -65,8 +76,14 @@ for line in sys.stdin:
         assert Path(params["cwd"]) == Path.cwd()
         assert params["mcpServers"] == []
         chunk("saved-sid", "user", "Past question")
+        update("saved-sid", "available_commands_update",
+               availableCommands=[{"name": "replay-check", "description": "Loading"}])
+        time.sleep(0.2)
         chunk("saved-sid", "agent", "Past reply")
-        result = {"configOptions": [MODE_OPTION]}
+        result = {"configOptions": [MODE_OPTION, MODEL_OPTION, EFFORT_OPTION]}
+    elif method == "session/close":
+        assert params["sessionId"] == "saved-sid"
+        result = {}
     elif method == "session/new":
         assert Path(params["cwd"]) == Path.cwd()
         assert params["mcpServers"] == []
@@ -74,13 +91,15 @@ for line in sys.stdin:
     elif method == "session/set_config_option":
         assert params == {"sessionId": "saved-sid", "configId": "mode",
                           "value": "workspace-write"}
-        result = {"configOptions": [{**MODE_OPTION, "currentValue": "workspace-write"}]}
+        mode = {**MODE_OPTION, "currentValue": "workspace-write"}
+        result = {"configOptions": [mode, MODEL_OPTION, EFFORT_OPTION]}
         update("saved-sid", "agent_message_chunk",
                content={"type": "text", "text": "Mode selected"})
     elif method == "session/prompt":
         assert params["sessionId"] == "saved-sid"
         assert params["prompt"] == [{"type": "text", "text": "Hello Codex"}]
         chunk("saved-sid", "user", "Hello Codex")
+        update("saved-sid", "session_info_update", title="Updated Codex title")
         send(id="permission-1", method="session/request_permission", params={
             "sessionId": "saved-sid",
             "toolCall": {"toolCallId": "tool-1", "title": "Test action", "kind": "execute"},
@@ -96,9 +115,22 @@ for line in sys.stdin:
                kind="execute", status="pending")
         update("saved-sid", "tool_call_update", toolCallId="tool-1", status="failed",
                content=[{"type": "content", "content": {"type": "text", "text": "Tool denied"}}])
+        update("saved-sid", "tool_call", toolCallId="tool-2", kind="execute",
+               title="Run a quiet command", status="in_progress",
+               rawInput={"command": "true", "cwd": str(Path.cwd())}, locations=[],
+               content=[{"type": "terminal", "terminalId": "tool-2"}])
+        update("saved-sid", "tool_call_update", toolCallId="tool-2", status="completed",
+               rawOutput={"exit_code": 0})
+        update("saved-sid", "tool_call", toolCallId="tool-3", kind="read",
+               title="Read notes.txt", status="in_progress",
+               locations=[{"path": "notes.txt"}])
+        update("saved-sid", "tool_call_update", toolCallId="tool-3", status="completed")
         chunk("saved-sid", "agent", "Denied, ")
         chunk("saved-sid", "agent", "continuing.")
         result = {"stopReason": "end_turn"}
     else:
         raise AssertionError(method)
     send(id=request_id, result=result)
+    if method == "session/set_config_option":
+        update("saved-sid", "config_option_update",
+               configOptions=[mode, MODEL_OPTION, {**EFFORT_OPTION, "currentValue": "high"}])

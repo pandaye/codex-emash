@@ -36,6 +36,8 @@
 (defvar-local codex-emash--config-options nil)
 (defvar-local codex-emash--list-loading nil)
 (defvar-local codex-emash--next-cursor nil)
+(defvar-local codex-emash--replay-events nil)
+(defvar-local codex-emash--rendering-replay nil)
 
 (defun codex-emash--live-p ()
   (process-live-p (map-elt codex-emash--client :process)))
@@ -105,7 +107,13 @@
       ;; A new session can publish slash commands before its response arrives.
       (when (or (null codex-emash--session-id)
                 (equal .sessionId codex-emash--session-id))
-        (pcase .update.sessionUpdate
+        (if (and emash-transcript--replaying
+                 (not codex-emash--rendering-replay)
+                 (member .update.sessionUpdate
+                         '("user_message_chunk" "agent_message_chunk"
+                           "agent_thought_chunk" "tool_call" "tool_call_update")))
+            (push notification codex-emash--replay-events)
+          (pcase .update.sessionUpdate
           ("user_message_chunk"
            (let ((text (alist-get 'text (alist-get 'content .update))))
              (when (and (stringp text)
@@ -123,11 +131,23 @@
           ("session_info_update"
            (emash-transcript-set-title .update.title))
           ("config_option_update"
-           (setq codex-emash--config-options .update.configOptions))
+           (setq codex-emash--config-options .update.configOptions)
+           (force-mode-line-update))
           ("usage_update"
            (setq emash-transcript--ctx-used .update.used
                  emash-transcript--ctx-size .update.size)
-           (force-mode-line-update)))))))
+           (force-mode-line-update))))))))
+
+(defun codex-emash--finish-replay ()
+  "Render buffered history in a single redisplay."
+  (let ((events (nreverse codex-emash--replay-events))
+        (inhibit-redisplay t)
+        (codex-emash--rendering-replay t))
+    (setq codex-emash--replay-events nil)
+    (dolist (event events)
+      (codex-emash--notification event))
+    (setq emash-transcript--replaying nil)
+    (emash-transcript-flush-stream t)))
 
 (defun codex-emash--tool-content (item)
   (let-alist item
@@ -143,12 +163,23 @@
       (let* ((previous (gethash .toolCallId emash-transcript--tools))
              (title (or .title (plist-get previous :title) "Tool"))
              (status (or .status (plist-get previous :status) "pending"))
-             (body (or (delq nil (seq-map #'codex-emash--tool-content .content))
-                       (plist-get previous :body))))
-        (puthash .toolCallId (list :title title :status status :body body)
+             (kind (or .kind (plist-get previous :kind)))
+             (input (or (and (consp .rawInput) (map-into .rawInput 'hash-table))
+                        (plist-get previous :input)))
+             (location (or (seq-some (lambda (item) (alist-get 'path item)) .locations)
+                           (plist-get previous :location)))
+             (output (or (delq nil (seq-map #'codex-emash--tool-content .content))
+                         (and (stringp .rawOutput) (list .rawOutput))
+                         (plist-get previous :output)))
+             (details (or (emash-transcript-format-tool-body
+                           :kind kind :raw-in input :cmd (and input (gethash 'command input)))
+                          location)))
+        (puthash .toolCallId (list :title title :status status :kind kind :input input
+                                  :location location :output output)
                  emash-transcript--tools)
-        (emash-transcript-upsert-tool-card .toolCallId :title title :status status
-                                           :body (string-join body "\n"))))))
+        (emash-transcript-upsert-tool-card
+         .toolCallId :title title :status status
+         :body (string-join (if details (cons details output) output) "\n"))))))
 
 (defun codex-emash--permission-reply (client id &optional option)
   (when (process-live-p (map-elt client :process))
@@ -198,17 +229,36 @@
                    (alist-get 'description command)))
            codex-emash--commands))
 
+(defun codex-emash--config-for-category (category)
+  (seq-find (lambda (option) (equal (alist-get 'category option) category))
+            codex-emash--config-options))
+
+(defun codex-emash--config-values (options)
+  (seq-mapcat (lambda (option)
+                (if (alist-get 'group option)
+                    (append (alist-get 'options option) nil)
+                  (list option)))
+              options))
+
+(defun codex-emash--mode-line-items ()
+  "Return the model and reasoning effort reported by the current session."
+  (let* ((model (codex-emash--config-for-category "model"))
+         (model-id (alist-get 'currentValue model))
+         (selected (and model-id
+                        (seq-find (lambda (option) (equal (alist-get 'value option) model-id))
+                                  (codex-emash--config-values (alist-get 'options model)))))
+         (model-name (or (alist-get 'name selected) model-id))
+         (effort (alist-get 'currentValue (codex-emash--config-for-category "thought_level"))))
+    (list (when (stringp model-name)
+            (propertize model-name 'face 'emash-prompt-face))
+          (when (stringp effort) effort))))
+
 (defun codex-emash--select-config (category)
   (unless (and codex-emash--session-id (codex-emash--live-p))
     (user-error "No connected Codex session"))
-  (let-alist (seq-find (lambda (option) (equal (alist-get 'category option) category))
-                       codex-emash--config-options)
+  (let-alist (codex-emash--config-for-category category)
     (unless .id (user-error "Codex did not offer a %s setting" category))
-    (let* ((options (seq-mapcat (lambda (option)
-                                 (if (alist-get 'group option)
-                                     (append (alist-get 'options option) nil)
-                                   (list option)))
-                               .options))
+    (let* ((options (codex-emash--config-values .options))
            (choices (mapcar (lambda (option)
                               (cons (alist-get 'name option) (alist-get 'value option)))
                             options))
@@ -218,13 +268,28 @@
       (codex-emash--request
        (acp-make-session-set-config-option-request
         :session-id codex-emash--session-id :config-id .id :value value)
-       (lambda (result) (setq codex-emash--config-options (alist-get 'configOptions result)))
+       (lambda (result)
+         (setq codex-emash--config-options (alist-get 'configOptions result))
+         (force-mode-line-update))
        (lambda (text) (message "Codex: %s" text))))))
+
+(defun codex-emash--update-buffer-title (title)
+  "Name the chat buffer after TITLE, falling back to the short session ID."
+  (when (or codex-emash--session-id title)
+    (let* ((target (format "codex: %s"
+                           (emash-chat-short-title (or codex-emash--session-id "session")
+                                                   title)))
+           (name (generate-new-buffer-name target (buffer-name))))
+      (unless (equal name (buffer-name))
+        (rename-buffer name)))))
 
 (define-derived-mode codex-emash-mode emash-mode "Codex"
   "Chat with Codex through ACP."
-  (setq-local emash-chat--send-fn #'codex-emash-send-or-cancel
+  (setq-local emash-transcript-title-fn #'codex-emash--update-buffer-title
+              emash-transcript-mode-line-fn #'codex-emash--mode-line-items
+              emash-chat--send-fn #'codex-emash-send-or-cancel
               emash-chat--cancel-fn #'codex-emash-cancel
+              emash-chat--reload-fn #'codex-emash-reload-session
               emash-chat--sessions-fn #'codex-emash
               emash-chat--kill-fn #'codex-emash--stop
               emash-chat--select-model-fn (lambda () (codex-emash--select-config "model"))
@@ -233,6 +298,7 @@
               emash-composer-command-alist-fn #'codex-emash--command-alist))
 
 (keymap-set codex-emash-mode-map "C-c C-t" #'undefined)
+(keymap-set codex-emash-mode-map "C-c C-u" #'codex-emash-usage)
 
 (defun codex-emash-cancel ()
   "Ask Codex to cancel the active turn."
@@ -288,14 +354,16 @@
                                      (codex-emash--live-p))))
                             (buffer-list)))))
       (pop-to-buffer existing)
-    (pop-to-buffer (generate-new-buffer "*codex-emash: connecting*"))
+    (pop-to-buffer (generate-new-buffer "codex: connecting"))
     (setq default-directory cwd)
     (codex-emash-mode)
     (setq codex-emash--session-id session-id
           emash-transcript--busy t
           emash-transcript--replaying (and session-id t))
+    (emash-transcript-set-title title)
     (let ((fail (lambda (text)
-                  (setq emash-transcript--replaying nil)
+                  (when emash-transcript--replaying
+                    (codex-emash--finish-replay))
                   (codex-emash--stop)
                   (emash-transcript-error text))))
       (codex-emash--connect
@@ -307,12 +375,12 @@
             (if-let* ((id (or session-id (alist-get 'sessionId result)))
                       ((and (stringp id) (not (string-empty-p id)))))
                 (progn
-                  (setq codex-emash--session-id id
-                        emash-transcript--replaying nil)
+                  (setq codex-emash--session-id id)
+                  (when emash-transcript--replaying
+                    (codex-emash--finish-replay))
                   (when-let* ((options (alist-get 'configOptions result)))
                     (setq codex-emash--config-options options))
-                  (rename-buffer (format "*codex-emash: %s*"
-                                         (emash-chat-short-title id title)) t)
+                  (codex-emash--update-buffer-title emash-transcript--title)
                   (emash-transcript-finish-turn))
               (funcall fail "Codex returned no session ID")))
           fail))
@@ -332,6 +400,11 @@
   (when (string-empty-p session-id) (user-error "Enter a Codex session ID"))
   (codex-emash--chat (or cwd (emash-chat-default-cwd)) session-id title))
 
+(defun codex-emash--session-list-help ()
+  (concat "   [RET: open  c: new  u: usage  g: refresh"
+          (when codex-emash--next-cursor "  m: more")
+          "  q: quit]\n"))
+
 (defun codex-emash--list-page (&optional more)
   (unless codex-emash--list-loading
     (setq codex-emash--list-loading t)
@@ -340,6 +413,7 @@
                    (setq codex-emash--list-loading nil)
                    (unless emash-session--items
                      (emash-session-render nil :heading "Codex Sessions"
+                                           :help (codex-emash--session-list-help)
                                            :empty-message (format "  %s\n" text)))
                    (message "Codex: %s" text))))
       (codex-emash--connect
@@ -358,8 +432,7 @@
                                           :title (or .title .sessionId) :updated .updatedAt)))
                                 .sessions))
                :heading "Codex Sessions"
-               :help (if .nextCursor "   [RET: open  c: new  g: refresh  m: more  q: quit]\n"
-                       "   [RET: open  c: new  g: refresh  q: quit]\n"))
+               :help (codex-emash--session-list-help))
               (when emash-session--items (forward-line 1))))
           fail))
        fail))))
@@ -382,8 +455,11 @@
                   emash-session--refresh-fn #'codex-emash--list-page)
       (use-local-map (copy-keymap emash-session-list-mode-map))
       (local-set-key (kbd "m") #'codex-emash--more)
+      (local-set-key (kbd "u") #'codex-emash-usage)
       (add-hook 'kill-buffer-hook #'codex-emash--stop nil t)
-      (emash-session-render nil :heading "Codex Sessions" :empty-message "  Loading sessions…\n"))
+      (emash-session-render nil :heading "Codex Sessions"
+                            :help (codex-emash--session-list-help)
+                            :empty-message "  Loading sessions…\n"))
     (setq default-directory (file-name-as-directory cwd)
           emash-session--cwd default-directory)
     (codex-emash--list-page)))
@@ -395,16 +471,30 @@
   (unless codex-emash--client (user-error "No Codex connection in this buffer"))
   (when (derived-mode-p 'codex-emash-mode)
     (emash-composer-cancel-pending-for-buffer (current-buffer))
-    (setq emash-transcript--replaying nil)
+    (when emash-transcript--replaying
+      (codex-emash--finish-replay))
     (emash-transcript-finish-turn nil nil "disconnected"))
   (setq codex-emash--list-loading nil)
   (codex-emash--stop))
+
+(defun codex-emash--usage-bar (remaining)
+  "Render a 20-cell terminal progress bar for REMAINING percent."
+  (let* ((percent (max 0 (min 100 remaining)))
+         (filled (round (/ percent 5.0)))
+         (face (cond
+                ((>= percent 50) 'emash-tool-success-face)
+                ((>= percent 20) 'emash-tool-pending-face)
+                (t 'emash-tool-error-face))))
+    (concat (propertize (make-string filled ?█) 'face face 'font-lock-face face)
+            (propertize (make-string (- 20 filled) ?░)
+                        'face 'emash-meta-face 'font-lock-face 'emash-meta-face)
+            (propertize (format " %3d%%" (round percent)) 'face face 'font-lock-face face))))
 
 (defun codex-emash--usage-window (window label)
   (let-alist window
     (when (numberp .usedPercent)
       (insert
-       (format "  %s  %.0f%% remaining%s\n"
+       (format "  %-26s %s\n"
                (cond
                 ((not (natnump .windowDurationMins)) label)
                 ((zerop (% .windowDurationMins 1440))
@@ -412,15 +502,19 @@
                 ((zerop (% .windowDurationMins 60))
                  (format "%dh" (/ .windowDurationMins 60)))
                 (t (format "%dm" .windowDurationMins)))
-               (max 0 (min 100 (- 100 .usedPercent)))
-               (if (numberp .resetsAt)
-                   (format-time-string "  ·  resets %Y-%m-%d %H:%M %Z" .resetsAt)
-                 ""))))))
+               (codex-emash--usage-bar (- 100 .usedPercent))))
+      (when (and (numberp .resetsAt) (> .resetsAt 0))
+        (insert (propertize (format-time-string "    Resets: %Y-%m-%d %H:%M %Z\n" .resetsAt)
+                            'face 'emash-meta-face 'font-lock-face 'emash-meta-face))))))
 
 (defun codex-emash--usage-render (result &optional status)
   (let ((inhibit-read-only t))
     (erase-buffer)
-    (insert (propertize "Codex Account Usage" 'face 'bold) "   [g: refresh  q: quit]\n\n")
+    (insert (propertize "Codex Account Quota" 'face 'bold 'font-lock-face 'bold)
+            (propertize "   [g: refresh  q: quit]\n"
+                        'face 'emash-meta-face 'font-lock-face 'emash-meta-face)
+            (propertize "────────────────────────────────────────────────────────\n\n"
+                        'face 'emash-divider-face 'font-lock-face 'emash-divider-face))
     (if status
         (insert status "\n")
       (let ((start (point))
@@ -431,13 +525,14 @@
           (let-alist (cdr entry)
             (let ((heading-start (point)))
               (insert (propertize (or .limitName .limitId (symbol-name (car entry)))
-                                  'face 'bold) "\n")
+                                  'face 'emash-prompt-face 'font-lock-face 'emash-prompt-face)
+                      "\n")
               (let ((section-start (point)))
                 (codex-emash--usage-window .primary "Primary")
                 (codex-emash--usage-window .secondary "Secondary")
                 (cond
-                 (.credits.unlimited (insert "  Credits  unlimited\n"))
-                 (.credits.balance (insert (format "  Credits  %s\n" .credits.balance))))
+                 (.credits.unlimited (insert (format "  %-26s unlimited\n" "Credits")))
+                 (.credits.balance (insert (format "  %-26s %s\n" "Credits" .credits.balance))))
                 (if (= (point) section-start)
                     (delete-region heading-start section-start)
                   (insert "\n"))))))
@@ -447,6 +542,8 @@
 
 (define-derived-mode codex-emash-usage-mode special-mode "Codex-Usage"
   "Display the Codex account's usage limits."
+  (setq-local truncate-lines nil
+              word-wrap t)
   (add-hook 'kill-buffer-hook #'codex-emash--stop nil t)
   (add-hook 'change-major-mode-hook #'codex-emash--stop nil t))
 
@@ -481,6 +578,68 @@
      fail)))
 
 (keymap-set codex-emash-usage-mode-map "g" #'codex-emash-usage)
+
+(defun codex-emash-reload-session (&optional _load-all)
+  "Reload the current session history while preserving the draft."
+  (interactive "P")
+  (unless (and codex-emash--session-id (codex-emash--live-p))
+    (user-error "No connected Codex session"))
+  (when emash-transcript--busy
+    (user-error "Wait for the current Codex operation to finish"))
+  (let ((session-id codex-emash--session-id)
+        (draft (emash-composer-text))
+        (cwd default-directory)
+        (fail (lambda (error-text)
+                (setq emash-transcript--replaying nil
+                      codex-emash--replay-events nil)
+                (emash-transcript-error error-text))))
+    (setq emash-transcript--busy t)
+    (codex-emash--request
+     `((:method . "session/close") (:params . ((sessionId . ,session-id))))
+     (lambda (_)
+       (setq emash-transcript--replaying t
+             codex-emash--replay-events nil)
+       (codex-emash--request
+        (acp-make-session-load-request :session-id session-id :cwd cwd)
+        (lambda (result)
+          (let ((events codex-emash--replay-events)
+                (inhibit-read-only t)
+                (inhibit-redisplay t))
+            (erase-buffer)
+            (emash-transcript-reset-state)
+            (emash-composer-setup)
+            (emash-composer-replace draft)
+            (setq codex-emash--replay-events events
+                  emash-transcript--replaying t)
+            (codex-emash--finish-replay)
+            (when-let* ((options (alist-get 'configOptions result)))
+              (setq codex-emash--config-options options))
+            (emash-transcript-finish-turn)
+            (message "Codex session history reloaded")))
+        fail))
+     fail)))
+
+;;;###autoload
+(defun codex-emash-reload ()
+  "Reload emash-core, codex-emash, and the current session history."
+  (interactive)
+  (let ((source (or (locate-library "codex-emash.el")
+                    (user-error "Cannot locate codex-emash source"))))
+    (emash-core-reload)
+    (load source nil t t)
+    (dolist (buffer (buffer-list))
+      (with-current-buffer buffer
+        (when (derived-mode-p 'codex-emash-mode)
+          (setq-local emash-transcript-title-fn #'codex-emash--update-buffer-title
+                      emash-transcript-mode-line-fn #'codex-emash--mode-line-items)
+          (codex-emash--update-buffer-title emash-transcript--title)
+          (force-mode-line-update))))
+    (when (and (derived-mode-p 'codex-emash-mode)
+               codex-emash--session-id (codex-emash--live-p))
+      (setq-local emash-chat--reload-fn #'codex-emash-reload-session)
+      (codex-emash-reload-session))
+    (message "Reloaded codex-emash from %s%s" source
+             (if emash-transcript--busy "; reloading session history…" ""))))
 
 (provide 'codex-emash)
 ;;; codex-emash.el ends here
