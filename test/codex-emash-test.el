@@ -3,6 +3,9 @@
 (require 'ert)
 (require 'cl-lib)
 
+(defvar codex-emash-command)
+(defvar codex-emash-usage-command)
+
 (defconst codex-emash-test--server
   (expand-file-name "fixtures/codex-acp.py" (file-name-directory load-file-name)))
 
