@@ -1,0 +1,4 @@
+*.elc
+*-autoloads.el
+*-pkg.el
+__pycache__/
