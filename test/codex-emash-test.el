@@ -156,4 +156,47 @@
         (when-let* ((buffer (get-buffer "*codex-emash-usage*")))
           (kill-buffer buffer))))))
 
+(ert-deftest codex-emash-agent-review ()
+  (let* ((codex-emash-command (list (executable-find "python3") codex-emash-test--server))
+         (emash-agent-allowed-roots (list default-directory))
+         (emash-agent-confirm nil)
+         (emash-agent-profiles '(("review" :backend codex :model "recorded-model"
+                                   :effort "high" :access read-only)))
+         (win (selected-window))
+         (id (plist-get (emash-agent-delegate "review" (expand-file-name default-directory) "one") :task_id))
+         (job (emash-agent--get id)))
+    (unwind-protect
+        (progn
+          (emash-agent-send id "two")
+          (codex-emash-test--wait
+           (lambda () (and (= (emash-agent-task-round job) 2)
+                           (eq (emash-agent-task-status job) 'completed))))
+          (should (eq (selected-window) win))
+          (should (equal (emash-agent-task-result job) "two"))
+          (should (equal (plist-get (emash-agent--snapshot job 1) :result) "one"))
+          (emash-agent-send id "hold")
+          (codex-emash-test--wait (lambda () (eq (emash-agent-task-status job) 'running)))
+          (emash-agent-cancel id)
+          (codex-emash-test--wait (lambda () (eq (emash-agent-task-status job) 'cancelled))))
+      (when-let* ((buf (emash-agent-task-buffer job))) (kill-buffer buf)))))
+
+(ert-deftest codex-emash-agent-failed-review ()
+  (let ((codex-emash-command (list (executable-find "python3") codex-emash-test--server))
+        (emash-agent-allowed-roots (list default-directory))
+        (emash-agent-confirm nil)
+        (emash-agent-profiles '(("review" :backend codex :model "recorded-model"
+                                  :effort "high" :access read-only))))
+    (dolist (text '("fail" "disconnect"))
+      (let* ((v (emash-agent-delegate "review" (expand-file-name default-directory) text))
+             (id (plist-get v :task_id))
+             (job (emash-agent--get id)))
+        (unwind-protect
+            (progn
+              (emash-agent-send id "never")
+              (codex-emash-test--wait (lambda () (emash-agent-task-closed job)))
+              (should (eq 'failed (emash-agent-task-status job)))
+              (should (equal "cancelled" (plist-get (emash-agent--snapshot job 2) :status)))
+              (should-not (emash-agent-task-result job)))
+          (when-let* ((buf (emash-agent-task-buffer job))) (kill-buffer buf)))))))
+
 ;;; codex-emash-test.el ends here

@@ -59,6 +59,7 @@
       (error (funcall failure (error-message-string err))))))
 
 (defun codex-emash--stop ()
+  (when (and codex-emash--client emash-agent-current) (emash-agent-close))
   (let ((client codex-emash--client))
     (setq codex-emash--client nil codex-emash--ready nil codex-emash--turn-id nil)
     (codex-emash-rpc-stop client)))
@@ -87,6 +88,7 @@
 
 (defun codex-emash--connection-lost (client text)
   (when (eq client codex-emash--client)
+    (when emash-agent-current (emash-agent-close))
     (setq codex-emash--client nil codex-emash--ready nil codex-emash--turn-id nil)
     (when (and (derived-mode-p 'codex-emash-mode) emash-transcript--busy)
       (setq emash-transcript--replaying nil)
@@ -131,10 +133,127 @@
                     (_ "pending"))
           :body body))))))
 
+;;; Delegated reviews
+
+(defvar-local codex-emash--review-round nil)
+(defvar-local codex-emash--review-answer nil)
+
+(defun codex-emash--review-fail (job n text)
+  (when (emash-agent-active-p job n)
+    (emash-agent-update job n 'error "review_failed")
+    (emash-transcript-error text)))
+
+(defun codex-emash-agent-cancel (job n)
+  (with-current-buffer (emash-agent-task-buffer job)
+    (cond
+     (codex-emash--turn-id
+      (codex-emash--request
+       "turn/interrupt" `((threadId . ,codex-emash--session-id)
+                          (turnId . ,codex-emash--turn-id))
+       #'ignore (lambda (_) (emash-agent-update job n 'error "interrupt_failed"))))
+     ;; A submitted turn without an ID will interrupt in its response callback.
+     ((not (equal n codex-emash--review-round))
+      (emash-agent-update job n 'cancelled)))))
+
+(defun codex-emash-agent-send (job n text)
+  (with-current-buffer (emash-agent-task-buffer job)
+    (unless (and (codex-emash--live-p) (not codex-emash--turn-id)
+                 (equal codex-emash--session-id (emash-agent-task-session job)))
+      (error "Review thread unavailable"))
+    (setq codex-emash--review-round n codex-emash--review-answer nil
+          emash-transcript--busy t codex-emash--usage nil)
+    (clrhash codex-emash--item-deltas)
+    (emash-transcript-user-message text)
+    (codex-emash--request
+     "turn/start"
+     `((threadId . ,codex-emash--session-id) (model . ,codex-emash--model)
+       (effort . ,codex-emash--effort) (approvalPolicy . "never")
+       (sandboxPolicy . ((type . "readOnly") (networkAccess . :false)))
+       (input . [((type . "text") (text . ,text) (text_elements . []))]))
+     (lambda (res)
+       (setq codex-emash--turn-id (alist-get 'id (alist-get 'turn res)))
+       (cond ((not codex-emash--turn-id) (emash-agent-update job n 'error "missing_turn"))
+             ((eq (emash-agent-task-status job) 'cancelling)
+              (codex-emash-agent-cancel job n))
+             (t (emash-agent-update job n 'progress))))
+     (lambda (_) (emash-agent-update job n 'error "turn_start_failed")))))
+
+(defun codex-emash--review-open (job n text config fail)
+  (let* ((dir (emash-agent-task-cwd job))
+         (disabled (mapcar (lambda (entry) (list (car entry) '(enabled . :false)))
+                           (alist-get 'mcp_servers config))))
+    (codex-emash--request
+     "thread/start"
+     `((cwd . ,dir) (model . ,codex-emash--model) (sandbox . "read-only")
+       (approvalPolicy . "never")
+       (config . ((mcp_servers . ,disabled)
+                  (features . ((apps . :false) (multi_agent . :false)))
+                  (model_reasoning_effort . ,codex-emash--effort))))
+     (lambda (res)
+       (when (emash-agent-active-p job n)
+         (let-alist res
+           (if (not (and (stringp .thread.id) (file-equal-p .thread.cwd dir)
+                         (equal .model codex-emash--model)
+                         (equal .approvalPolicy "never") (equal .sandbox.type "readOnly")
+                         (eq .sandbox.networkAccess :false)))
+               (funcall fail "Review policy or model mismatch")
+             (setq codex-emash--session-id .thread.id)
+             (setf (emash-agent-task-session job) .thread.id)
+             (codex-emash--request
+              "mcpServerStatus/list" `((threadId . ,.thread.id))
+              (lambda (inventory)
+                (when (emash-agent-active-p job n)
+                  (if (or (alist-get 'nextCursor inventory)
+                          (not (vectorp (alist-get 'data inventory)))
+                          (seq-some (lambda (server) (alist-get 'tools server))
+                                    (alist-get 'data inventory)))
+                      (funcall fail "Cannot isolate review tools")
+                    (codex-emash-agent-send job n text))))
+              fail)))))
+     fail)))
+
+(defun codex-emash-agent-start (job n text)
+  (with-current-buffer (generate-new-buffer "codex: review")
+    (setq default-directory (emash-agent-task-cwd job))
+    (codex-emash-mode)
+    (emash-agent-bind job)
+    (setq codex-emash--model (plist-get (emash-agent-task-profile job) :model)
+          codex-emash--effort (plist-get (emash-agent-task-profile job) :effort)
+          codex-emash--read-only t)
+    (emash-transcript-set-title (emash-agent-task-title job))
+    (let ((fail (lambda (msg) (codex-emash--review-fail job n msg))))
+      (codex-emash--connect
+       (lambda ()
+         (codex-emash--models
+          nil nil
+          (lambda (models)
+            (let ((model (seq-find (lambda (m) (equal (alist-get 'model m) codex-emash--model))
+                                   models)))
+              (if (not (seq-some (lambda (eff)
+                                   (equal codex-emash--effort (alist-get 'reasoningEffort eff)))
+                                 (alist-get 'supportedReasoningEfforts model)))
+                  (funcall fail "Unknown review model or effort")
+                (codex-emash--request
+                 "config/read" `((cwd . ,default-directory))
+                 (lambda (res)
+                   (when (emash-agent-active-p job n)
+                     (codex-emash--review-open job n text (alist-get 'config res) fail)))
+                 fail))))
+          fail))
+       fail))))
+
+(emash-agent-register-backend 'codex
+                              :available (lambda () (executable-find (car codex-emash-command)))
+                              :start #'codex-emash-agent-start
+                              :send #'codex-emash-agent-send :cancel #'codex-emash-agent-cancel)
+
 (defun codex-emash--notification (notification)
   (let-alist (alist-get 'params notification)
     (when (and codex-emash--session-id (equal .threadId codex-emash--session-id)
-               (not emash-transcript--replaying))
+               (not emash-transcript--replaying)
+               (or (not emash-agent-current)
+                   (and codex-emash--turn-id
+                        (equal (or .turnId .turn.id) codex-emash--turn-id))))
       (pcase (alist-get 'method notification)
         ("thread/name/updated" (emash-transcript-set-title .threadName))
         ("turn/started"
@@ -142,7 +261,11 @@
         ("item/started"
          (unless (member .item.type '("agentMessage" "reasoning" "userMessage"))
            (codex-emash--item .item nil)))
-        ("item/completed" (codex-emash--item .item nil))
+        ("item/completed"
+         (when (and emash-agent-current (equal .item.type "agentMessage")
+                    (not (equal .item.phase "commentary")))
+           (setq codex-emash--review-answer .item.text))
+         (codex-emash--item .item nil))
         ("item/agentMessage/delta"
          (puthash .itemId t codex-emash--item-deltas)
          (emash-transcript-assistant-chunk .delta))
@@ -163,6 +286,14 @@
         ("turn/completed"
          (setq codex-emash--turn-id nil)
          (emash-composer-cancel-pending-for-buffer (current-buffer))
+         (when emash-agent-current
+           (let ((event (cond ((equal .turn.status "interrupted") 'cancelled)
+                              ((and (equal .turn.status "completed") (not .turn.error)
+                                    (stringp codex-emash--review-answer)) 'completed)
+                              (t 'error))))
+             (emash-agent-update emash-agent-current codex-emash--review-round event
+                                 (if (eq event 'completed) codex-emash--review-answer
+                                   "review_failed"))))
          (if .turn.error.message
              (emash-transcript-error .turn.error.message)
            (emash-transcript-finish-turn (alist-get 'totalTokens codex-emash--usage)
@@ -189,6 +320,7 @@
                                "item/fileChange/requestApproval"
                                "item/permissions/requestApproval")))
         (codex-emash-rpc-error client id -32601 "Method not supported"))
+       (emash-agent-current (funcall reply "decline"))
        ((not (and codex-emash--session-id (equal .params.threadId codex-emash--session-id)
                   (or (null codex-emash--turn-id)
                       (equal .params.turnId codex-emash--turn-id))))
@@ -225,6 +357,7 @@
         (when codex-emash--read-only "read-only")))
 
 (defun codex-emash--select-config (category)
+  (when emash-agent-current (user-error "This review is managed by Emash delegation"))
   (unless (and codex-emash--session-id (codex-emash--live-p))
     (user-error "No connected Codex session"))
   (if (equal category "mode")
@@ -260,15 +393,15 @@
              (when (member choice efforts) (setq codex-emash--effort choice))))
          (force-mode-line-update))))))
 
-(defun codex-emash--models (cursor models callback)
+(defun codex-emash--models (cursor models callback &optional failure)
   (codex-emash--request
    "model/list" (when cursor `((cursor . ,cursor)))
    (lambda (result)
      (let-alist result
        (let ((all (append models .data nil)))
-         (if .nextCursor (codex-emash--models .nextCursor all callback)
+         (if .nextCursor (codex-emash--models .nextCursor all callback failure)
            (funcall callback all)))))
-   (lambda (text) (message "Codex: %s" text))))
+   (or failure (lambda (text) (message "Codex: %s" text)))))
 
 (defun codex-emash--render-history (thread turns)
   (let ((draft (emash-composer-text))
@@ -354,6 +487,7 @@
 (defun codex-emash-send-or-cancel (&optional _arg)
   "Send the composer text or cancel an active turn when the composer is empty."
   (interactive)
+  (when emash-agent-current (user-error "This review is managed by Emash delegation"))
   (unless (and codex-emash--session-id (codex-emash--live-p))
     (user-error "No connected Codex session"))
   (when codex-emash--read-only
@@ -654,6 +788,7 @@
 (defun codex-emash-reload-session (&optional _load-all)
   "Reload the current session history while preserving the draft."
   (interactive "P")
+  (when emash-agent-current (user-error "This review is managed by Emash delegation"))
   (unless (and codex-emash--session-id (codex-emash--live-p))
     (user-error "No connected Codex session"))
   (when emash-transcript--busy
@@ -693,7 +828,7 @@
                       emash-transcript-mode-line-fn #'codex-emash--mode-line-items)
           (codex-emash--update-buffer-title emash-transcript--title)
           (force-mode-line-update))))
-    (when (and (derived-mode-p 'codex-emash-mode)
+    (when (and (derived-mode-p 'codex-emash-mode) (not emash-agent-current)
                codex-emash--session-id (codex-emash--live-p))
       (setq-local emash-chat--reload-fn #'codex-emash-reload-session)
       (codex-emash-reload-session))

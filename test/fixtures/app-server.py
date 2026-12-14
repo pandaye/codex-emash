@@ -76,6 +76,39 @@ for line in sys.stdin:
                 "model": params.get("model", "default-model"),
                 "reasoningEffort": params.get("config", {}).get("model_reasoning_effort", "low"),
             }
+        elif method == "config/read":
+            result = {"config": {"mcp_servers": {"example": {}}}}
+        elif method == "mcpServerStatus/list":
+            result = {"data": []}
+        elif method == "thread/start" and "sandbox" in params:
+            assert params["sandbox"] == "read-only" and params["approvalPolicy"] == "never"
+            assert not params["config"]["mcp_servers"]["example"]["enabled"]
+            result = {"thread": thread, "model": params["model"], "approvalPolicy": "never",
+                      "sandbox": {"type": "readOnly", "networkAccess": False}}
+        elif method == "turn/start" and params.get("approvalPolicy") == "never":
+            assert params["sandboxPolicy"] == {"type": "readOnly", "networkAccess": False}
+            assert params["model"] == "recorded-model" and params["effort"] == "high"
+            key = params["input"][0]["text"]
+            send(id=request["id"], result={"turn": {"id": key}})
+            if key == "disconnect":
+                break
+            if key == "fail":
+                notify("turn/completed", turn={"id": key, "status": "failed",
+                                               "error": {"message": "private error"}})
+                continue
+            if key == "hold":
+                continue
+            notify("turn/completed", turn={"id": "old", "status": "completed"})
+            send(id="deny", method="item/fileChange/requestApproval",
+                 params={"threadId": thread["id"], "turnId": key})
+            assert json.loads(next(sys.stdin))["result"]["decision"] == "decline"
+            notify("item/completed", turnId=key, item=item(key, "agentMessage", text=key))
+            notify("turn/completed", turn={"id": key, "status": "completed"})
+            continue
+        elif method == "turn/interrupt":
+            send(id=request["id"], result={})
+            notify("turn/completed", turn={"id": params["turnId"], "status": "interrupted"})
+            continue
         elif method == "thread/start":
             result = {"thread": {"id": "new-sid", "cwd": params["cwd"]},
                       "model": "default-model", "reasoningEffort": "low"}
