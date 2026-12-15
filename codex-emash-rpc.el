@@ -8,7 +8,7 @@
 
 (cl-defstruct (codex-emash-rpc (:constructor codex-emash-rpc--create))
   process stderr buffer
-  (partial "")
+  partial ; Incomplete line, newest chunk first.
   (next-id 0)
   (pending (make-hash-table :test 'eql))
   notification-handler request-handler disconnect-handler)
@@ -73,12 +73,16 @@
 
 (defun codex-emash-rpc--filter (connection _process chunk)
   "Accumulate CHUNK and dispatch complete JSON lines for CONNECTION."
-  (let* ((text (concat (codex-emash-rpc-partial connection) chunk))
-         (end (cl-position ?\n text :from-end t)))
-    (setf (codex-emash-rpc-partial connection)
-          (if end (substring text (1+ end)) text))
-    (when end
-      (dolist (line (split-string (substring text 0 end) "\n" t))
+  (if (not (string-search "\n" chunk))
+      (push chunk (codex-emash-rpc-partial connection))
+    (let* ((lines (split-string chunk "\n"))
+           (tail (car (last lines)))
+           (parts (codex-emash-rpc-partial connection)))
+      (setf (codex-emash-rpc-partial connection)
+            (unless (string-empty-p tail) (list tail)))
+      (when parts
+        (setcar lines (mapconcat #'identity (nreverse (cons (car lines) parts)) "")))
+      (dolist (line (delete "" (nbutlast lines)))
         (condition-case error-data
             (codex-emash-rpc--dispatch
              connection (json-parse-string line :object-type 'alist :null-object nil))

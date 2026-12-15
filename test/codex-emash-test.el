@@ -8,6 +8,34 @@
 (defvar codex-emash--client)
 (defvar codex-emash--effort)
 
+(ert-deftest codex-emash-fragmented-rpc ()
+  (require 'codex-emash)
+  (let* (seen
+         (conn (codex-emash-rpc--create
+                :notification-handler (lambda (msg) (push (alist-get 'method msg) seen)))))
+    (codex-emash-rpc--filter conn nil "{\"method\":\"")
+    (let ((prefix (codex-emash-rpc-partial conn)))
+      (codex-emash-rpc--filter conn nil "一")
+      (should (eq prefix (cdr (codex-emash-rpc-partial conn)))))
+    (codex-emash-rpc--filter conn nil "二\"}\n\n{\"method\":\"三\"}\n{")
+    (codex-emash-rpc--filter conn nil "\"method\":\"四\"}\n")
+    (should (equal (reverse seen) '("一二" "三" "四")))))
+
+(ert-deftest codex-emash-command-output-chunks ()
+  (require 'codex-emash)
+  (with-temp-buffer
+    (codex-emash-mode)
+    (setq-local codex-emash--session-id "s")
+    (dolist (text '("first" " second"))
+      (codex-emash--notification
+       `((method . "item/commandExecution/outputDelta")
+         (params (threadId . "s") (itemId . "x") (delta . ,text)))))
+    (should (equal (gethash "x" codex-emash--item-deltas) '(" second" "first")))
+    (codex-emash--notification
+     '((method . "item/completed")
+       (params (threadId . "s") (item (type . "commandExecution") (id . "x")))))
+    (should (string-search "first second" (buffer-string)))))
+
 (defconst codex-emash-test--server
   (expand-file-name "fixtures/app-server.py" (file-name-directory load-file-name)))
 

@@ -119,7 +119,8 @@
               (body (string-join
                      (delq nil (list (and .command (concat "$ " .command))
                                      (or .aggregatedOutput
-                                         (gethash .id codex-emash--item-deltas))
+                                         (when-let* ((parts (gethash .id codex-emash--item-deltas)))
+                                           (mapconcat #'identity (reverse parts) "")))
                                      (unless (string-empty-p changes) changes)
                                      .error.message))
                      "\n")))
@@ -276,8 +277,7 @@
              (puthash .itemId (if summary 'summary 'content) codex-emash--item-deltas)
              (emash-transcript-thought-chunk .delta))))
         ("item/commandExecution/outputDelta"
-         (puthash .itemId (concat (gethash .itemId codex-emash--item-deltas) .delta)
-                  codex-emash--item-deltas))
+         (push .delta (gethash .itemId codex-emash--item-deltas)))
         ("thread/tokenUsage/updated"
          (setq codex-emash--usage .tokenUsage.last
                emash-transcript--ctx-used .tokenUsage.total.totalTokens
