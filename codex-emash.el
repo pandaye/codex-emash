@@ -156,6 +156,12 @@
      ((not (equal n codex-emash--review-round))
       (emash-agent-update job n 'cancelled)))))
 
+(defun codex-emash--title (text)
+  "Keep TEXT compact even when Codex returns a whole prompt."
+  (when-let* ((line (emash-transcript-single-line-title text))
+              ((not (string-empty-p line))))
+    (truncate-string-to-width line 72 nil nil "…")))
+
 (defun codex-emash-agent-send (job n text)
   (with-current-buffer (emash-agent-task-buffer job)
     (unless (and (codex-emash--live-p) (not codex-emash--turn-id)
@@ -176,7 +182,13 @@
        (cond ((not codex-emash--turn-id) (emash-agent-update job n 'error "missing_turn"))
              ((eq (emash-agent-task-status job) 'cancelling)
               (codex-emash-agent-cancel job n))
-             (t (emash-agent-update job n 'progress))))
+             (t
+              (when (= n 1)
+                (codex-emash--request
+                 "thread/name/set" `((threadId . ,codex-emash--session-id)
+                                     (name . ,emash-transcript--title))
+                 #'ignore (lambda (err) (message "Codex review title: %s" err))))
+              (emash-agent-update job n 'progress))))
      (lambda (_) (emash-agent-update job n 'error "turn_start_failed")))))
 
 (defun codex-emash--review-open (job n text config fail)
@@ -221,7 +233,8 @@
     (setq codex-emash--model (plist-get (emash-agent-task-profile job) :model)
           codex-emash--effort (plist-get (emash-agent-task-profile job) :effort)
           codex-emash--read-only t)
-    (emash-transcript-set-title (emash-agent-task-title job))
+    (emash-transcript-set-title (or (codex-emash--title (emash-agent-task-title job))
+                                    (emash-agent-task-name job)))
     (let ((fail (lambda (msg) (codex-emash--review-fail job n msg))))
       (codex-emash--connect
        (lambda ()
@@ -256,7 +269,7 @@
                    (and codex-emash--turn-id
                         (equal (or .turnId .turn.id) codex-emash--turn-id))))
       (pcase (alist-get 'method notification)
-        ("thread/name/updated" (emash-transcript-set-title .threadName))
+        ("thread/name/updated" (emash-transcript-set-title (codex-emash--title .threadName)))
         ("turn/started"
          (setq codex-emash--turn-id .turn.id emash-transcript--busy t))
         ("item/started"
@@ -280,7 +293,7 @@
          (push .delta (gethash .itemId codex-emash--item-deltas)))
         ("thread/tokenUsage/updated"
          (setq codex-emash--usage .tokenUsage.last
-               emash-transcript--ctx-used .tokenUsage.total.totalTokens
+               emash-transcript--ctx-used .tokenUsage.last.totalTokens
                emash-transcript--ctx-size .tokenUsage.modelContextWindow)
          (force-mode-line-update))
         ("turn/completed"
@@ -416,8 +429,14 @@
       (dolist (item (append (alist-get 'items turn) nil))
         (codex-emash--item item t))
       (emash-transcript-finish-turn))
-    (setq emash-transcript--replaying nil)
-    (emash-transcript-set-title (or (alist-get 'name thread) emash-transcript--title))
+    ;; Live buffers from older versions cached cumulative usage.
+    (setq emash-transcript--replaying nil
+          emash-transcript--ctx-used (alist-get 'totalTokens codex-emash--usage))
+    (if-let* ((title (or (codex-emash--title (alist-get 'name thread))
+                         emash-transcript--title
+                         (codex-emash--title (alist-get 'preview thread)))))
+        (emash-transcript-set-title title)
+      (codex-emash--update-buffer-title nil))
     (emash-transcript-finish-turn)))
 
 (defun codex-emash--read-history (callback fail)
@@ -567,14 +586,17 @@
                                      (equal codex-emash--session-id session-id)
                                      (codex-emash--live-p))))
                             (buffer-list)))))
-      (pop-to-buffer existing)
+      (progn
+        (pop-to-buffer existing)
+        (unless emash-transcript--title
+          (emash-transcript-set-title (codex-emash--title title))))
     (pop-to-buffer (generate-new-buffer "codex: connecting"))
     (setq default-directory cwd)
     (codex-emash-mode)
     (setq codex-emash--session-id session-id
           emash-transcript--busy t
           emash-transcript--replaying (and session-id t))
-    (emash-transcript-set-title title)
+    (emash-transcript-set-title (codex-emash--title title))
     (let ((fail (lambda (text)
                   (setq emash-transcript--replaying nil)
                   (codex-emash--stop)
@@ -593,7 +615,7 @@
                       default-directory (file-name-as-directory (or .thread.cwd cwd)))
                 (if session-id
                     (codex-emash--read-history #'codex-emash--render-history fail)
-                  (emash-transcript-set-title (or .thread.name title))
+                  (emash-transcript-set-title (codex-emash--title .thread.name))
                   (codex-emash--update-buffer-title emash-transcript--title)
                   (emash-transcript-finish-turn)))))
           fail))
@@ -642,7 +664,8 @@
                        (seq-map (lambda (item)
                                   (let-alist item
                                     (list :id .id :cwd .cwd
-                                          :title (or .name (and (not (equal .preview "")) .preview) .id)
+                                          :title (or (codex-emash--title .name)
+                                                     (codex-emash--title .preview) .id)
                                           :updated (and .updatedAt (* 1000 .updatedAt)))))
                                 .data))
                :heading "Codex Sessions"

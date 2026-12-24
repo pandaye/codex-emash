@@ -61,6 +61,9 @@
             (codex-emash-test--wait
              (lambda () (string-search "Saved session" (buffer-string))))
             (should (derived-mode-p 'emash-session-list-mode))
+            (let ((preview (plist-get (cadr emash-session--items) :title)))
+              (should (string-prefix-p "Review 任务" preview))
+              (should (<= (string-width preview) 72)))
             (should (eq (key-binding (kbd "u")) #'codex-emash-usage))
             (emash-session-open-at-point)
             (should emash-transcript--replaying)
@@ -71,6 +74,7 @@
                              (not emash-transcript--busy))))
             (should (string-match-p "recorded-model · medium" (emash-transcript-mode-line)))
             (should (equal (buffer-name) "codex: Saved session"))
+            (should-not (string-search "Saved session" (emash-transcript-mode-line)))
             (should (eq (key-binding (kbd "C-c C-u")) #'codex-emash-usage))
             (emash-composer-replace "Unsent draft")
             (emash-ui-with-transcript-write
@@ -78,12 +82,17 @@
                 (goto-char (emash-ui-insert-point))
                 (insert "Stale display\n")))
             (let ((connection codex-emash--client))
+              (setq codex-emash--usage '((totalTokens . 40633))
+                    emash-transcript--ctx-used 638601
+                    emash-transcript--ctx-size 258400)
+              (should (string-search " · 247%%>" (emash-transcript-mode-line)))
               (should (commandp 'codex-emash-reload))
               (codex-emash-reload)
               (should (eq connection codex-emash--client))
               (codex-emash-test--wait
                (lambda () (and (not emash-transcript--busy)
                                (string-search "Past reply" (buffer-string))))))
+            (should (string-search " · 16%%>" (emash-transcript-mode-line)))
             (should-not (string-search "Stale display" (buffer-string)))
             (should (equal (emash-composer-text) "Unsent draft"))
             (should (string-search "Past reply" (buffer-string)))
@@ -117,6 +126,8 @@
                              (not emash-transcript--busy))))
             (goto-char (point-min))
             (should (equal (buffer-name) "codex: Updated Codex title"))
+            (should-not (string-search "Updated Codex title" (emash-transcript-mode-line)))
+            (should (string-search " · 25%%>" (emash-transcript-mode-line)))
             (should (= 1 (how-many "Hello Codex" (point-min) (point-max))))
             (should (string-empty-p (emash-composer-text)))
             (emash-ui-set-fold "tool-tool-1" nil)
@@ -191,7 +202,8 @@
          (emash-agent-profiles '(("review" :backend codex :model "recorded-model"
                                    :effort "high" :access read-only)))
          (win (selected-window))
-         (id (plist-get (emash-agent-delegate "review" (expand-file-name default-directory) "one") :task_id))
+         (id (plist-get (emash-agent-delegate "review" (expand-file-name default-directory)
+                                              "one" "Review docs") :task_id))
          (job (emash-agent--get id)))
     (unwind-protect
         (progn

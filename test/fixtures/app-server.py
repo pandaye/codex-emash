@@ -50,7 +50,8 @@ for line in sys.stdin:
             }
             result = {"rateLimits": snapshot, "rateLimitsByLimitId": {"codex": snapshot}}
         elif method == "thread/list":
-            result = {"data": [thread]}
+            result = {"data": [thread, {**thread, "id": "old", "name": " ",
+                                        "preview": "Review\n" + "任务" * 1000}]}
         elif method == "thread/read":
             assert params["threadId"] == thread["id"]
             assert not params.get("includeTurns")
@@ -90,6 +91,12 @@ for line in sys.stdin:
             assert params["model"] == "recorded-model" and params["effort"] == "high"
             key = params["input"][0]["text"]
             send(id=request["id"], result={"turn": {"id": key}})
+            if key in ("one", "fail", "disconnect"):
+                rename = json.loads(next(sys.stdin))
+                assert rename["method"] == "thread/name/set"
+                assert rename["params"] == {"threadId": thread["id"],
+                                            "name": "Review docs" if key == "one" else "review"}
+                send(id=rename["id"], result={})
             if key == "disconnect":
                 break
             if key == "fail":
@@ -128,6 +135,9 @@ for line in sys.stdin:
             send(id=request["id"], result={"turn": turn})
             notify("turn/started", turn=turn)
             notify("thread/name/updated", threadName="Updated Codex title")
+            notify("thread/tokenUsage/updated", turnId=turn_id,
+                   tokenUsage={"last": {"totalTokens": 25000}, "total": {"totalTokens": 3000000},
+                               "modelContextWindow": 100000})
             for tool_id, command in [("tool-1", "Read notes.txt"), ("tool-2", "true")]:
                 tool = item(tool_id, "commandExecution", command=command, status="inProgress")
                 notify("item/started", turnId=turn_id, item=tool)
