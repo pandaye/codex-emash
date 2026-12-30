@@ -261,6 +261,13 @@
                               :start #'codex-emash-agent-start
                               :send #'codex-emash-agent-send :cancel #'codex-emash-agent-cancel)
 
+(emash-topics-register-backend 'codex
+                               :label "Codex"
+                               :available (lambda () (executable-find (car codex-emash-command)))
+                               :open #'codex-emash-open-session
+                               :new #'codex-emash-new-session
+                               :list-sessions-fn #'codex-emash)
+
 (defun codex-emash--notification (notification)
   (let-alist (alist-get 'params notification)
     (when (and codex-emash--session-id (equal .threadId codex-emash--session-id)
@@ -469,6 +476,8 @@
 
 (defun codex-emash--update-buffer-title (title)
   "Name the chat buffer after TITLE, falling back to the short session ID."
+  (when (and codex-emash--session-id title)
+    (emash-topics-update-session-title 'codex codex-emash--session-id title))
   (when (or codex-emash--session-id title)
     (let* ((target (format "codex: %s"
                            (emash-chat-short-title (or codex-emash--session-id "session")
@@ -526,24 +535,25 @@
       (clrhash codex-emash--item-deltas)
       (setq emash-transcript--busy t codex-emash--usage nil)
       (force-mode-line-update)
-      (codex-emash--request
-       "turn/start"
-       (append `((threadId . ,codex-emash--session-id)
-                 (input . [((type . "text") (text . ,text) (text_elements . []))]))
-               (when codex-emash--model `((model . ,codex-emash--model)))
-               (when codex-emash--effort `((effort . ,codex-emash--effort)))
-               (when codex-emash--approval-policy
-                 `((approvalPolicy . ,codex-emash--approval-policy)))
-               (when codex-emash--sandbox
-                 `((sandboxPolicy . ((type . ,codex-emash--sandbox))))))
-       (lambda (result)
-         (when emash-transcript--busy
-           (setq codex-emash--turn-id (alist-get 'id (alist-get 'turn result)))))
-       (lambda (error-text)
-         (emash-composer-cancel-pending-for-buffer (current-buffer))
-         (emash-transcript-error error-text)
-         (when (string-empty-p (emash-composer-text))
-           (emash-composer-replace draft))))))))
+      (let ((payload-text (emash-topics-prepare-prompt text)))
+        (codex-emash--request
+         "turn/start"
+         (append `((threadId . ,codex-emash--session-id)
+                   (input . [((type . "text") (text . ,payload-text) (text_elements . []))]))
+                 (when codex-emash--model `((model . ,codex-emash--model)))
+                 (when codex-emash--effort `((effort . ,codex-emash--effort)))
+                 (when codex-emash--approval-policy
+                   `((approvalPolicy . ,codex-emash--approval-policy)))
+                 (when codex-emash--sandbox
+                   `((sandboxPolicy . ((type . ,codex-emash--sandbox))))))
+         (lambda (result)
+           (when emash-transcript--busy
+             (setq codex-emash--turn-id (alist-get 'id (alist-get 'turn result)))))
+         (lambda (error-text)
+           (emash-composer-cancel-pending-for-buffer (current-buffer))
+           (emash-transcript-error error-text)
+           (when (string-empty-p (emash-composer-text))
+             (emash-composer-replace draft)))))))))
 
 (defun codex-emash--open-thread (session-id cwd success fail)
   (if session-id
@@ -574,7 +584,7 @@
        fail)
     (codex-emash--request "thread/start" `((cwd . ,cwd)) success fail)))
 
-(defun codex-emash--chat (cwd &optional session-id title)
+(defun codex-emash--chat (cwd &optional session-id title on-created)
   (setq cwd (file-name-as-directory (expand-file-name cwd)))
   (unless (and (not (file-remote-p cwd)) (file-directory-p cwd))
     (user-error "Codex requires an existing local directory: %s" cwd))
@@ -614,18 +624,27 @@
                       codex-emash--effort .reasoningEffort
                       default-directory (file-name-as-directory (or .thread.cwd cwd)))
                 (if session-id
-                    (codex-emash--read-history #'codex-emash--render-history fail)
+                    (progn
+                      (emash-topics-attach-buffer 'codex .thread.id default-directory
+                                                  emash-transcript--title)
+                      (codex-emash--read-history #'codex-emash--render-history fail))
                   (emash-transcript-set-title (codex-emash--title .thread.name))
                   (codex-emash--update-buffer-title emash-transcript--title)
+                  (when (functionp on-created)
+                    (funcall on-created .thread.id default-directory
+                             emash-transcript--title))
+                  (emash-topics-attach-buffer 'codex .thread.id default-directory
+                                              emash-transcript--title)
                   (emash-transcript-finish-turn)))))
           fail))
        fail))))
 
 ;;;###autoload
-(defun codex-emash-new-session (&optional cwd)
-  "Start a Codex session in CWD or the current project."
+(defun codex-emash-new-session (&optional cwd on-created)
+  "Start a Codex session in CWD or the current project.
+When ON-CREATED is non-nil, calls (ON-CREATED SESSION-ID CWD TITLE)."
   (interactive (list (when current-prefix-arg (read-directory-name "Codex directory: "))))
-  (codex-emash--chat (or cwd (emash-chat-default-cwd))))
+  (codex-emash--chat (or cwd (emash-chat-default-cwd)) nil nil on-created))
 
 ;;;###autoload
 (defun codex-emash-open-session (session-id &optional cwd title)
@@ -636,7 +655,7 @@
   (codex-emash--chat (or cwd (emash-chat-default-cwd)) session-id title))
 
 (defun codex-emash--session-list-help ()
-  (concat "   [RET: open  c: new  u: usage  g: refresh"
+  (concat "   [RET: open  c: new  t: topic  u: usage  g: refresh"
           (when codex-emash--next-cursor "  m: more")
           "  q: quit]\n"))
 
@@ -647,7 +666,8 @@
            (fail (lambda (text)
                    (setq codex-emash--list-loading nil)
                    (unless emash-session--items
-                     (emash-session-render nil :heading "Codex Sessions"
+                     (emash-session-render nil :backend 'codex
+                                           :heading "Codex Sessions"
                                            :help (codex-emash--session-list-help)
                                            :empty-message (format "  %s\n" text)))
                    (message "Codex: %s" text))))
@@ -668,6 +688,7 @@
                                                      (codex-emash--title .preview) .id)
                                           :updated (and .updatedAt (* 1000 .updatedAt)))))
                                 .data))
+               :backend 'codex
                :heading "Codex Sessions"
                :help (codex-emash--session-list-help))
               (when emash-session--items (forward-line 1))))
@@ -687,14 +708,18 @@
     (pop-to-buffer (get-buffer-create "*codex-emash-sessions*"))
     (unless (derived-mode-p 'emash-session-list-mode)
       (emash-session-list-mode)
-      (setq-local emash-session--open-fn #'codex-emash-open-session
+      (setq-local emash-session--backend 'codex
+                  emash-session--open-fn #'codex-emash-open-session
                   emash-session--new-fn #'codex-emash-new-session
                   emash-session--refresh-fn #'codex-emash--list-page)
-      (use-local-map (copy-keymap emash-session-list-mode-map))
-      (local-set-key (kbd "m") #'codex-emash--more)
-      (local-set-key (kbd "u") #'codex-emash-usage)
+      (let ((map (make-sparse-keymap)))
+        (set-keymap-parent map emash-session-list-mode-map)
+        (define-key map (kbd "m") #'codex-emash--more)
+        (define-key map (kbd "u") #'codex-emash-usage)
+        (use-local-map map))
       (add-hook 'kill-buffer-hook #'codex-emash--stop nil t)
-      (emash-session-render nil :heading "Codex Sessions"
+      (emash-session-render nil :backend 'codex
+                            :heading "Codex Sessions"
                             :help (codex-emash--session-list-help)
                             :empty-message "  Loading sessions…\n"))
     (setq default-directory (file-name-as-directory cwd)
