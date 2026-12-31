@@ -201,13 +201,11 @@
 
 (defun codex-emash--disable-emash-mcp-config (config)
   "Return `mcp_servers' overrides disabling only `emash' in CONFIG."
-  (seq-map (lambda (entry) (list (car entry) '(enabled . :false)))
-           (seq-filter (lambda (entry)
-                         (let ((key (car entry)))
-                           (and (or (symbolp key) (stringp key))
-                                (equal (if (symbolp key) (symbol-name key) key)
-                                       "emash"))))
-                       (alist-get 'mcp_servers config))))
+  (when (seq-some (lambda (entry)
+                    (and (consp entry)
+                         (member (car entry) '(emash "emash"))))
+                  (alist-get 'mcp_servers config))
+    '((emash (enabled . :false)))))
 
 (defun codex-emash-agent-send (job n text)
   (with-current-buffer (emash-agent-task-buffer job)
