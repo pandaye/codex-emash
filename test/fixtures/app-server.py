@@ -78,18 +78,22 @@ for line in sys.stdin:
                 "reasoningEffort": params.get("config", {}).get("model_reasoning_effort", "low"),
             }
         elif method == "config/read":
-            result = {"config": {"mcp_servers": {"example": {}}}}
+            result = {"config": {"mcp_servers": {"example": {}, "emash": {}}}}
         elif method == "mcpServerStatus/list":
-            result = {"data": []}
+            raise AssertionError("mcpServerStatus/list must not be called")
         elif method == "thread/start" and "sandbox" in params:
             assert params["sandbox"] == "read-only" and params["approvalPolicy"] == "never"
-            assert not params["config"]["mcp_servers"]["example"]["enabled"]
+            assert params["config"]["mcp_servers"] == {"emash": {"enabled": False}}
+            assert "multi_agent" not in params["config"].get("features", {})
             result = {"thread": thread, "model": params["model"], "approvalPolicy": "never",
                       "sandbox": {"type": "readOnly", "networkAccess": False}}
         elif method == "turn/start" and params.get("approvalPolicy") == "never":
             assert params["sandboxPolicy"] == {"type": "readOnly", "networkAccess": False}
             assert params["model"] == "recorded-model" and params["effort"] == "high"
-            key = params["input"][0]["text"]
+            raw_text = params["input"][0]["text"]
+            key = raw_text.split("</emash-delegation>\n\n", 1)[-1]
+            if key in ("one", "fail", "disconnect"):
+                assert raw_text.startswith("<emash-delegation ")
             send(id=request["id"], result={"turn": {"id": key}})
             if key in ("one", "fail", "disconnect"):
                 rename = json.loads(next(sys.stdin))

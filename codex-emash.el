@@ -195,6 +195,20 @@
               ((not (string-empty-p line))))
     (truncate-string-to-width line 72 nil nil "…")))
 
+(defun codex-emash--agent-read-only-p (job)
+  "Return non-nil when delegated JOB uses `read-only' access."
+  (eq (plist-get (emash-agent-task-profile job) :access) 'read-only))
+
+(defun codex-emash--disable-emash-mcp-config (config)
+  "Return `mcp_servers' overrides disabling only `emash' in CONFIG."
+  (seq-map (lambda (entry) (list (car entry) '(enabled . :false)))
+           (seq-filter (lambda (entry)
+                         (let ((key (car entry)))
+                           (and (or (symbolp key) (stringp key))
+                                (equal (if (symbolp key) (symbol-name key) key)
+                                       "emash"))))
+                       (alist-get 'mcp_servers config))))
+
 (defun codex-emash-agent-send (job n text)
   (with-current-buffer (emash-agent-task-buffer job)
     (unless (and (codex-emash--live-p) (not codex-emash--turn-id)
@@ -204,95 +218,128 @@
           emash-transcript--busy t codex-emash--usage nil)
     (clrhash codex-emash--item-deltas)
     (emash-transcript-user-message text)
-    (codex-emash--request
-     "turn/start"
-     `((threadId . ,codex-emash--session-id) (model . ,codex-emash--model)
-       (effort . ,codex-emash--effort) (approvalPolicy . "never")
-       (sandboxPolicy . ((type . "readOnly") (networkAccess . :false)))
-       (input . [((type . "text") (text . ,text) (text_elements . []))]))
-     (lambda (res)
-       (setq codex-emash--turn-id (alist-get 'id (alist-get 'turn res)))
-       (cond ((not codex-emash--turn-id) (emash-agent-update job n 'error "missing_turn"))
-             ((eq (emash-agent-task-status job) 'cancelling)
-              (codex-emash-agent-cancel job n))
-             (t
-              (when (= n 1)
-                (codex-emash--request
-                 "thread/name/set" `((threadId . ,codex-emash--session-id)
-                                     (name . ,emash-transcript--title))
-                 #'ignore (lambda (err) (message "Codex review title: %s" err))))
-              (emash-agent-update job n 'progress))))
-     (lambda (_) (emash-agent-update job n 'error "turn_start_failed")))))
+    (let* ((read-only (codex-emash--agent-read-only-p job))
+           (approval (if read-only "never" "on-request"))
+           (sandbox-policy (if read-only
+                               '((type . "readOnly") (networkAccess . :false))
+                             '((type . "workspaceWrite")))))
+      (codex-emash--request
+       "turn/start"
+       (append `((threadId . ,codex-emash--session-id)
+                 (approvalPolicy . ,approval)
+                 (sandboxPolicy . ,sandbox-policy)
+                 (input . [((type . "text") (text . ,text) (text_elements . []))]))
+               (when codex-emash--model `((model . ,codex-emash--model)))
+               (when codex-emash--effort `((effort . ,codex-emash--effort))))
+       (lambda (res)
+         (setq codex-emash--turn-id (alist-get 'id (alist-get 'turn res)))
+         (cond ((not codex-emash--turn-id) (emash-agent-update job n 'error "missing_turn"))
+               ((eq (emash-agent-task-status job) 'cancelling)
+                (codex-emash-agent-cancel job n))
+               (t
+                (when (= n 1)
+                  (codex-emash--request
+                   "thread/name/set" `((threadId . ,codex-emash--session-id)
+                                       (name . ,emash-transcript--title))
+                   #'ignore (lambda (err) (message "Codex review title: %s" err))))
+                (emash-agent-update job n 'progress))))
+       (lambda (_) (emash-agent-update job n 'error "turn_start_failed"))))))
 
 (defun codex-emash--review-open (job n text config fail)
   (let* ((dir (emash-agent-task-cwd job))
-         (disabled (mapcar (lambda (entry) (list (car entry) '(enabled . :false)))
-                           (alist-get 'mcp_servers config))))
+         (read-only (codex-emash--agent-read-only-p job))
+         (sandbox (if read-only "read-only" "workspace-write"))
+         (expected-sandbox (if read-only "readOnly" "workspaceWrite"))
+         (approval (if read-only "never" "on-request"))
+         (disabled (codex-emash--disable-emash-mcp-config config))
+         (thread-config (append (when disabled `((mcp_servers . ,disabled)))
+                                '((features . ((apps . :false))))
+                                (when codex-emash--effort
+                                  `((model_reasoning_effort . ,codex-emash--effort))))))
     (codex-emash--request
      "thread/start"
-     `((cwd . ,dir) (model . ,codex-emash--model) (sandbox . "read-only")
-       (approvalPolicy . "never")
-       (config . ((mcp_servers . ,disabled)
-                  (features . ((apps . :false) (multi_agent . :false)))
-                  (model_reasoning_effort . ,codex-emash--effort))))
+     (append `((cwd . ,dir)
+               (sandbox . ,sandbox)
+               (approvalPolicy . ,approval)
+               (config . ,thread-config))
+             (when codex-emash--model `((model . ,codex-emash--model))))
      (lambda (res)
        (when (emash-agent-active-p job n)
          (let-alist res
-           (if (not (and (stringp .thread.id) (file-equal-p .thread.cwd dir)
-                         (equal .model codex-emash--model)
-                         (equal .approvalPolicy "never") (equal .sandbox.type "readOnly")
-                         (eq .sandbox.networkAccess :false)))
+           (if (not (and (stringp .thread.id)
+                         (file-equal-p .thread.cwd dir)
+                         (equal .sandbox.type expected-sandbox)
+                         (or (not read-only)
+                             (and (equal .model codex-emash--model)
+                                  (equal .approvalPolicy "never")
+                                  (eq .sandbox.networkAccess :false)))))
                (funcall fail "Review policy or model mismatch")
              (setq codex-emash--session-id .thread.id)
              (setf (emash-agent-task-session job) .thread.id)
-             (codex-emash--request
-              "mcpServerStatus/list" `((threadId . ,.thread.id))
-              (lambda (inventory)
-                (when (emash-agent-active-p job n)
-                  (if (or (alist-get 'nextCursor inventory)
-                          (not (vectorp (alist-get 'data inventory)))
-                          (seq-some (lambda (server) (alist-get 'tools server))
-                                    (alist-get 'data inventory)))
-                      (funcall fail "Cannot isolate review tools")
-                    (codex-emash-agent-send job n text))))
-              fail)))))
+             (codex-emash-agent-send job n text)))))
      fail)))
 
 (defun codex-emash-agent-start (job n text)
-  (with-current-buffer (generate-new-buffer "codex: review")
+  (with-current-buffer (generate-new-buffer (format "codex: %s" (emash-agent-task-name job)))
     (setq default-directory (emash-agent-task-cwd job))
     (codex-emash-mode)
     (emash-agent-bind job)
-    (setq codex-emash--model (plist-get (emash-agent-task-profile job) :model)
-          codex-emash--effort (plist-get (emash-agent-task-profile job) :effort)
-          codex-emash--read-only t)
-    (emash-transcript-set-title (or (codex-emash--title (emash-agent-task-title job))
-                                    (emash-agent-task-name job)))
-    (let ((fail (lambda (msg) (codex-emash--review-fail job n msg))))
-      (codex-emash--connect
-       (lambda ()
-         (codex-emash--models
-          nil nil
-          (lambda (models)
-            (let ((model (seq-find (lambda (m) (equal (alist-get 'model m) codex-emash--model))
-                                   models)))
-              (if (not (seq-some (lambda (eff)
-                                   (equal codex-emash--effort (alist-get 'reasoningEffort eff)))
-                                 (alist-get 'supportedReasoningEfforts model)))
-                  (funcall fail "Unknown review model or effort")
-                (codex-emash--request
-                 "config/read" `((cwd . ,default-directory))
-                 (lambda (res)
-                   (when (emash-agent-active-p job n)
-                     (codex-emash--review-open job n text (alist-get 'config res) fail)))
-                 fail))))
-          fail))
-       fail))))
+    (let* ((profile (emash-agent-task-profile job))
+           (req-model (plist-get profile :model))
+           (req-effort (plist-get profile :effort)))
+      (setq-local emash-auto-approve-policy nil)
+      (setq codex-emash--model req-model
+            codex-emash--effort req-effort
+            codex-emash--read-only (codex-emash--agent-read-only-p job))
+      (emash-transcript-set-title (or (codex-emash--title (emash-agent-task-title job))
+                                      (emash-agent-task-name job)))
+      (let ((fail (lambda (msg) (codex-emash--review-fail job n msg))))
+        (codex-emash--connect
+         (lambda ()
+           (codex-emash--models
+            nil nil
+            (lambda (models)
+              (when (emash-agent-active-p job n)
+                (let* ((model (if req-model
+                                  (seq-find (lambda (m)
+                                              (equal (alist-get 'model m) req-model))
+                                            models)
+                                (or (seq-find (lambda (m)
+                                                (eq (alist-get 'isDefault m) t))
+                                              models)
+                                    (car models))))
+                       (resolved-model (and model (alist-get 'model model)))
+                       (supported (alist-get 'supportedReasoningEfforts model))
+                       (effort-ok (if req-effort
+                                      (seq-some (lambda (eff)
+                                                  (equal req-effort
+                                                         (alist-get 'reasoningEffort eff)))
+                                                supported)
+                                    t))
+                       (resolved-effort
+                        (or req-effort
+                            (alist-get 'defaultReasoningEffort model)
+                            (and (> (length supported) 0)
+                                 (alist-get 'reasoningEffort (elt supported 0))))))
+                  (if (or (not (stringp resolved-model)) (not effort-ok))
+                      (funcall fail "Unknown review model or effort")
+                    (setq codex-emash--model resolved-model
+                          codex-emash--effort resolved-effort)
+                    (codex-emash--request
+                     "config/read" `((cwd . ,default-directory))
+                     (lambda (res)
+                       (when (emash-agent-active-p job n)
+                         (codex-emash--review-open job n text (alist-get 'config res) fail)))
+                     fail)))))
+            fail))
+         fail)))))
 
 (emash-agent-register-backend 'codex
+                              :access-modes '(read-only workspace-write)
                               :available (lambda () (executable-find (car codex-emash-command)))
                               :start #'codex-emash-agent-start
-                              :send #'codex-emash-agent-send :cancel #'codex-emash-agent-cancel)
+                              :send #'codex-emash-agent-send
+                              :cancel #'codex-emash-agent-cancel)
 
 (emash-topics-register-backend 'codex
                                :label "Codex"
@@ -356,6 +403,9 @@
 (defun codex-emash--server-request (client request)
   (let-alist request
     (let* ((id .id)
+           (buf (current-buffer))
+           (job emash-agent-current)
+           (round codex-emash--review-round)
            (permissions (equal .method "item/permissions/requestApproval"))
            (grants .params.permissions)
            (reply
@@ -373,10 +423,12 @@
                                "item/fileChange/requestApproval"
                                "item/permissions/requestApproval")))
         (codex-emash-rpc-error client id -32601 "Method not supported"))
-       (emash-agent-current (funcall reply "decline"))
-       ((not (and codex-emash--session-id (equal .params.threadId codex-emash--session-id)
-                  (or (null codex-emash--turn-id)
-                      (equal .params.turnId codex-emash--turn-id))))
+       ((and job (codex-emash--agent-read-only-p job))
+        (funcall reply "decline"))
+       ((or (and job (not (emash-agent-active-p job round)))
+            (not (and codex-emash--session-id (equal .params.threadId codex-emash--session-id)
+                      (or (null codex-emash--turn-id)
+                          (equal .params.turnId codex-emash--turn-id)))))
         (funcall reply "cancel"))
        (t
         (let* ((title (or .params.command .params.reason
@@ -387,28 +439,46 @@
                          title))
                (choices (append '(("Approve once" . "accept"))
                                 (unless permissions '(("Approve for session" . "acceptForSession")))
-                                '(("Reject" . "decline") ("Cancel turn" . "cancel")))))
-          (emash-composer-enqueue-or-prompt
-           (list :id id :tag 'codex :kind 'approval
-                 :buffer (current-buffer) :title title :detail detail
-                 :choices choices
-                 :on-decision reply
-                 :cancel-fn (lambda (_) (funcall reply "cancel"))
-                 :prompt-fn
-                 (lambda (_)
-                   (let ((decision "cancel"))
-                     (unwind-protect
-                         (when (codex-emash-rpc-live-p client)
-                           (let ((prompt (format "Codex permission [%s]: " title)))
-                             (setq decision
-                                   (or (cdr (assoc
-                                             (if emash-composer-permission-reader
-                                                 (funcall emash-composer-permission-reader
-                                                          prompt (mapcar #'car choices))
-                                               (completing-read prompt choices nil t))
-                                             choices))
-                                       "cancel"))))
-                       (funcall reply decision))))))))))))
+                                '(("Reject" . "decline") ("Cancel turn" . "cancel"))))
+               (item nil)
+               (finish
+                (lambda (decision)
+                  (when item
+                    (setq emash-composer--pending-interactions
+                          (remq item emash-composer--pending-interactions)))
+                  (when (buffer-live-p buf)
+                    (with-current-buffer buf (force-mode-line-update)))
+                  (funcall reply decision)
+                  (when (and job round
+                             (buffer-live-p buf)
+                             (eq (emash-agent-task-status job) 'waiting-user)
+                             (zerop (emash-composer-pending-count buf))
+                             (buffer-local-value 'codex-emash--turn-id buf))
+                    (emash-agent-update job round 'progress)))))
+          (when job
+            (emash-agent-update job round 'permission))
+          (setq item
+                (list :id id :tag 'codex :kind 'approval
+                      :buffer buf :title title :detail detail
+                      :choices choices
+                      :on-decision finish
+                      :cancel-fn (lambda (_) (funcall finish "cancel"))
+                      :prompt-fn
+                      (lambda (_)
+                        (let ((decision "cancel"))
+                          (unwind-protect
+                              (when (codex-emash-rpc-live-p client)
+                                (let ((prompt (format "Codex permission [%s]: " title)))
+                                  (setq decision
+                                        (or (cdr (assoc
+                                                  (if emash-composer-permission-reader
+                                                      (funcall emash-composer-permission-reader
+                                                               prompt (mapcar #'car choices))
+                                                    (completing-read prompt choices nil t))
+                                                  choices))
+                                            "cancel"))))
+                            (funcall finish decision))))))
+          (emash-composer-enqueue-or-prompt item)))))))
 
 (defun codex-emash--mode-line-items ()
   (list (when codex-emash--model
@@ -555,15 +625,16 @@
 
 (defun codex-emash--update-buffer-title (title)
   "Name the chat buffer after TITLE, falling back to the short session ID."
-  (when (and codex-emash--session-id title)
-    (emash-topics-update-session-title 'codex codex-emash--session-id title))
-  (when (or codex-emash--session-id title)
-    (let* ((target (format "codex: %s"
-                           (emash-chat-short-title (or codex-emash--session-id "session")
-                                                   title)))
-           (name (generate-new-buffer-name target (buffer-name))))
-      (unless (equal name (buffer-name))
-        (rename-buffer name)))))
+  (unless emash-agent-current
+    (when (and codex-emash--session-id title)
+      (emash-topics-update-session-title 'codex codex-emash--session-id title))
+    (when (or codex-emash--session-id title)
+      (let* ((target (format "codex: %s"
+                             (emash-chat-short-title (or codex-emash--session-id "session")
+                                                     title)))
+             (name (generate-new-buffer-name target (buffer-name))))
+        (unless (equal name (buffer-name))
+          (rename-buffer name))))))
 
 (define-derived-mode codex-emash-mode emash-mode "Codex"
   "Chat with Codex App Server."
