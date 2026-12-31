@@ -196,8 +196,8 @@
     (truncate-string-to-width line 72 nil nil "…")))
 
 (defun codex-emash--agent-read-only-p (job)
-  "Return non-nil when delegated JOB uses `read-only' access."
-  (eq (plist-get (emash-agent-task-profile job) :access) 'read-only))
+  "Return non-nil unless delegated JOB explicitly uses `workspace-write'."
+  (not (eq (plist-get (emash-agent-task-profile job) :access) 'workspace-write)))
 
 (defun codex-emash--disable-emash-mcp-config (config)
   "Return `mcp_servers' overrides disabling only `emash' in CONFIG."
@@ -267,9 +267,9 @@
            (if (not (and (stringp .thread.id)
                          (file-equal-p .thread.cwd dir)
                          (equal .sandbox.type expected-sandbox)
+                         (equal .approvalPolicy approval)
                          (or (not read-only)
                              (and (equal .model codex-emash--model)
-                                  (equal .approvalPolicy "never")
                                   (eq .sandbox.networkAccess :false)))))
                (funcall fail "Review policy or model mismatch")
              (setq codex-emash--session-id .thread.id)
@@ -439,20 +439,23 @@
                                 (unless permissions '(("Approve for session" . "acceptForSession")))
                                 '(("Reject" . "decline") ("Cancel turn" . "cancel"))))
                (item nil)
+               (replied nil)
                (finish
                 (lambda (decision)
-                  (when item
-                    (setq emash-composer--pending-interactions
-                          (remq item emash-composer--pending-interactions)))
-                  (when (buffer-live-p buf)
-                    (with-current-buffer buf (force-mode-line-update)))
-                  (funcall reply decision)
-                  (when (and job round
-                             (buffer-live-p buf)
-                             (eq (emash-agent-task-status job) 'waiting-user)
-                             (zerop (emash-composer-pending-count buf))
-                             (buffer-local-value 'codex-emash--turn-id buf))
-                    (emash-agent-update job round 'progress)))))
+                  (unless replied
+                    (setq replied t)
+                    (when item
+                      (setq emash-composer--pending-interactions
+                            (remq item emash-composer--pending-interactions)))
+                    (when (buffer-live-p buf)
+                      (with-current-buffer buf (force-mode-line-update)))
+                    (funcall reply decision)
+                    (when (and job round
+                               (buffer-live-p buf)
+                               (eq (emash-agent-task-status job) 'waiting-user)
+                               (zerop (emash-composer-pending-count buf))
+                               (buffer-local-value 'codex-emash--turn-id buf))
+                      (emash-agent-update job round 'progress))))))
           (when job
             (emash-agent-update job round 'permission))
           (setq item
