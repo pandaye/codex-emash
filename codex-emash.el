@@ -38,7 +38,33 @@
 (defvar-local codex-emash--list-loading nil)
 (defvar-local codex-emash--next-cursor nil)
 (defvar-local codex-emash--item-deltas nil)
+(defvar-local codex-emash--item-delta-sizes nil)
+(defvar-local codex-emash--load-all nil)
 (defvar-local codex-emash--usage nil)
+
+(defcustom codex-emash-max-rpc-pages 200
+  "Maximum cursor pagination rounds for `thread/turns/list' or `model/list'."
+  :type 'integer
+  :group 'emash)
+
+(defun codex-emash--append-output-delta (item-id delta)
+  "Record streaming command output DELTA for ITEM-ID with bounded memory."
+  (when (and (stringp item-id) (stringp delta) (not (string-empty-p delta)))
+    (unless (hash-table-p codex-emash--item-delta-sizes)
+      (setq codex-emash--item-delta-sizes (make-hash-table :test 'equal)))
+    (let* ((cap (if (and (integerp emash-max-tool-output-chars)
+                         (> emash-max-tool-output-chars 0))
+                    (* 2 emash-max-tool-output-chars)
+                  32768))
+           (cur (gethash item-id codex-emash--item-delta-sizes 0))
+           (len (length delta)))
+      (when (< cur cap)
+        (let ((slice (if (> (+ cur len) cap)
+                         (substring delta 0 (- cap cur))
+                       delta)))
+          (push slice (gethash item-id codex-emash--item-deltas))
+          (puthash item-id (+ cur (length slice))
+                   codex-emash--item-delta-sizes))))))
 
 (defun codex-emash--live-p ()
   (codex-emash-rpc-live-p codex-emash--client))
@@ -116,14 +142,21 @@
                         (lambda (change)
                           (let-alist change (format "%s\n%s" .path (or .diff ""))))
                         .changes "\n"))
-              (body (string-join
-                     (delq nil (list (and .command (concat "$ " .command))
-                                     (or .aggregatedOutput
-                                         (when-let* ((parts (gethash .id codex-emash--item-deltas)))
-                                           (mapconcat #'identity (reverse parts) "")))
-                                     (unless (string-empty-p changes) changes)
-                                     .error.message))
-                     "\n")))
+              (raw-output
+               (or .aggregatedOutput
+                   (when-let* ((parts (gethash .id codex-emash--item-deltas)))
+                     (mapconcat #'identity (reverse parts) ""))))
+              (body (emash-transcript-truncate-output
+                     (string-join
+                      (delq nil (list (and .command (concat "$ " .command))
+                                      raw-output
+                                      (unless (string-empty-p changes) changes)
+                                      .error.message))
+                      "\n"))))
+         (when (member .status '("completed" "failed" "declined" "interrupted"))
+           (remhash .id codex-emash--item-deltas)
+           (when (hash-table-p codex-emash--item-delta-sizes)
+             (remhash .id codex-emash--item-delta-sizes)))
          (emash-transcript-upsert-tool-card
           .id :title (or .command .tool .query
                          (and (> (length .changes) 0) (alist-get 'path (elt .changes 0)))
@@ -297,7 +330,7 @@
              (puthash .itemId (if summary 'summary 'content) codex-emash--item-deltas)
              (emash-transcript-thought-chunk .delta))))
         ("item/commandExecution/outputDelta"
-         (push .delta (gethash .itemId codex-emash--item-deltas)))
+         (codex-emash--append-output-delta .itemId .delta))
         ("thread/tokenUsage/updated"
          (setq codex-emash--usage .tokenUsage.last
                emash-transcript--ctx-used .tokenUsage.last.totalTokens
@@ -348,11 +381,18 @@
        (t
         (let* ((title (or .params.command .params.reason
                           (if grants (json-serialize grants) "Codex approval")))
+               (detail (if (and .params.command .params.reason
+                                (not (equal .params.command .params.reason)))
+                           (format "%s\n%s" .params.reason .params.command)
+                         title))
                (choices (append '(("Approve once" . "accept"))
                                 (unless permissions '(("Approve for session" . "acceptForSession")))
                                 '(("Reject" . "decline") ("Cancel turn" . "cancel")))))
           (emash-composer-enqueue-or-prompt
-           (list :buffer (current-buffer) :title title
+           (list :id id :tag 'codex :kind 'approval
+                 :buffer (current-buffer) :title title :detail detail
+                 :choices choices
+                 :on-decision reply
                  :cancel-fn (lambda (_) (funcall reply "cancel"))
                  :prompt-fn
                  (lambda (_)
@@ -394,50 +434,87 @@
            (setq codex-emash--sandbox sandbox))
           ((and (pred stringp) policy)
            (setq codex-emash--approval-policy policy))))
-    (codex-emash--models
-     nil nil
-     (lambda (models)
-       (let ((model (seq-find (lambda (entry)
-                                (equal (alist-get 'model entry) codex-emash--model))
-                              models)))
-         (if (equal category "model")
-             (let* ((ids (mapcar (lambda (entry) (alist-get 'model entry)) models))
-                    (id (completing-read "Codex model: " ids nil t)))
-               (when-let* ((entry (seq-find (lambda (entry) (equal (alist-get 'model entry) id))
-                                            models)))
-                 (setq codex-emash--model id
-                       codex-emash--effort (alist-get 'defaultReasoningEffort entry))))
-           (let* ((efforts (seq-map (lambda (entry) (alist-get 'reasoningEffort entry))
-                                    (alist-get 'supportedReasoningEfforts model)))
-                  (choice (and efforts (completing-read "Codex effort: " efforts nil t))))
-             (when (member choice efforts) (setq codex-emash--effort choice))))
-         (force-mode-line-update))))))
+    (let ((buf (current-buffer)))
+      (codex-emash--models
+       nil nil
+       (lambda (models)
+         ;; Defer minibuffer prompt out of the RPC process filter so it never
+         ;; deadlocks `rimel' / `read-key' or blocks process I/O.
+         (run-at-time
+          0 nil
+          (lambda ()
+            (when (buffer-live-p buf)
+              (with-current-buffer buf
+                (if (or (> (minibuffer-depth) 0)
+                        (and (fboundp 'emash-composer--busy-reading-key-p)
+                             (emash-composer--busy-reading-key-p)))
+                    (message "Codex: finish current input, then retry C-c C-m / C-c C-e")
+                  (let ((model (seq-find (lambda (entry)
+                                           (equal (alist-get 'model entry) codex-emash--model))
+                                         models)))
+                    (if (equal category "model")
+                        (let* ((ids (mapcar (lambda (entry) (alist-get 'model entry)) models))
+                               (id (completing-read "Codex model: " ids nil t)))
+                          (when-let* ((entry (seq-find (lambda (entry)
+                                                         (equal (alist-get 'model entry) id))
+                                                       models)))
+                            (setq codex-emash--model id
+                                  codex-emash--effort (alist-get 'defaultReasoningEffort entry))))
+                      (let* ((efforts (seq-map (lambda (entry) (alist-get 'reasoningEffort entry))
+                                               (alist-get 'supportedReasoningEfforts model)))
+                             (choice (and efforts (completing-read "Codex effort: " efforts nil t))))
+                        (when (member choice efforts) (setq codex-emash--effort choice))))
+                    (force-mode-line-update))))))))))))
 
-(defun codex-emash--models (cursor models callback &optional failure)
-  (codex-emash--request
-   "model/list" (when cursor `((cursor . ,cursor)))
-   (lambda (result)
-     (let-alist result
-       (let ((all (append models .data nil)))
-         (if .nextCursor (codex-emash--models .nextCursor all callback failure)
-           (funcall callback all)))))
-   (or failure (lambda (text) (message "Codex: %s" text)))))
+(defun codex-emash--valid-next-cursor-p (next prev page)
+  "Return non-nil when NEXT is a new non-empty cursor within PAGE cap."
+  (and (stringp next)
+       (not (string-empty-p next))
+       (not (equal next prev))
+       (< page codex-emash-max-rpc-pages)))
+
+(defun codex-emash--models (cursor models callback &optional failure page)
+  (let ((page (or page 0)))
+    (codex-emash--request
+     "model/list" (when cursor `((cursor . ,cursor)))
+     (lambda (result)
+       (let-alist result
+         (let ((all (append models .data nil)))
+           (if (codex-emash--valid-next-cursor-p .nextCursor cursor page)
+               (codex-emash--models .nextCursor all callback failure (1+ page))
+             (funcall callback all)))))
+     (or failure (lambda (text) (message "Codex: %s" text))))))
 
 (defun codex-emash--render-history (thread turns)
-  (let ((draft (emash-composer-text))
-        (inhibit-read-only t)
-        (inhibit-redisplay t))
+  (let* ((draft (emash-composer-text))
+         (inhibit-read-only t)
+         (inhibit-redisplay t)
+         (max-turns (and (not codex-emash--load-all)
+                         (boundp 'emash-max-replay-turns)
+                         (integerp emash-max-replay-turns)
+                         (> emash-max-replay-turns 0)
+                         emash-max-replay-turns))
+         (total (length turns))
+         (hidden (if (and max-turns (> total max-turns))
+                     (- total max-turns)
+                   0))
+         (visible-turns (if (> hidden 0) (nthcdr hidden turns) turns)))
     (erase-buffer)
     (emash-transcript-reset-state)
     (emash-composer-setup)
     (emash-composer-replace draft)
     (setq emash-transcript--replaying t)
-    (dolist (turn turns)
+    (when (> hidden 0)
+      (emash-transcript-insert-hidden-notice
+       (format "… %d earlier %s hidden (showing latest %d; press C-u C-c C-r to load all) …\n\n"
+               hidden (if (= hidden 1) "turn" "turns") max-turns)))
+    (dolist (turn visible-turns)
       (dolist (item (append (alist-get 'items turn) nil))
         (codex-emash--item item t))
       (emash-transcript-finish-turn))
     ;; Live buffers from older versions cached cumulative usage.
     (setq emash-transcript--replaying nil
+          codex-emash--load-all nil
           emash-transcript--ctx-used (alist-get 'totalTokens codex-emash--usage))
     (if-let* ((title (or (codex-emash--title (alist-get 'name thread))
                          emash-transcript--title
@@ -452,7 +529,7 @@
    (lambda (result)
      (let-alist result
        (if (equal .thread.historyMode "paginated")
-           (codex-emash--read-turns .thread nil nil callback fail)
+           (codex-emash--read-turns .thread nil nil callback fail 0)
          (codex-emash--request
           "thread/read" `((threadId . ,codex-emash--session-id) (includeTurns . t))
           (lambda (history)
@@ -461,18 +538,20 @@
           fail))))
    fail))
 
-(defun codex-emash--read-turns (thread cursor turns callback fail)
-  (codex-emash--request
-   "thread/turns/list"
-   (append `((threadId . ,codex-emash--session-id) (sortDirection . "asc")
-             (itemsView . "full") (limit . 50))
-           (when cursor `((cursor . ,cursor))))
-   (lambda (result)
-     (let-alist result
-       (let ((all (nconc turns (append .data nil))))
-         (if .nextCursor (codex-emash--read-turns thread .nextCursor all callback fail)
-           (funcall callback thread all)))))
-   fail))
+(defun codex-emash--read-turns (thread cursor turns callback fail &optional page)
+  (let ((page (or page 0)))
+    (codex-emash--request
+     "thread/turns/list"
+     (append `((threadId . ,codex-emash--session-id) (sortDirection . "asc")
+               (itemsView . "full") (limit . 50))
+             (when cursor `((cursor . ,cursor))))
+     (lambda (result)
+       (let-alist result
+         (let ((all (nconc turns (append .data nil))))
+           (if (codex-emash--valid-next-cursor-p .nextCursor cursor page)
+               (codex-emash--read-turns thread .nextCursor all callback fail (1+ page))
+             (funcall callback thread all)))))
+     fail)))
 
 (defun codex-emash--update-buffer-title (title)
   "Name the chat buffer after TITLE, falling back to the short session ID."
@@ -489,6 +568,7 @@
 (define-derived-mode codex-emash-mode emash-mode "Codex"
   "Chat with Codex App Server."
   (setq-local codex-emash--item-deltas (make-hash-table :test 'equal)
+              codex-emash--item-delta-sizes (make-hash-table :test 'equal)
               emash-transcript-title-fn #'codex-emash--update-buffer-title
               emash-transcript-mode-line-fn #'codex-emash--mode-line-items
               emash-chat--send-fn #'codex-emash-send-or-cancel
@@ -533,6 +613,8 @@
       (emash-composer-clear)
       (emash-transcript-user-message text)
       (clrhash codex-emash--item-deltas)
+      (when (hash-table-p codex-emash--item-delta-sizes)
+        (clrhash codex-emash--item-delta-sizes))
       (setq emash-transcript--busy t codex-emash--usage nil)
       (force-mode-line-update)
       (let ((payload-text (emash-topics-prepare-prompt text)))
@@ -833,17 +915,22 @@ When ON-CREATED is non-nil, calls (ON-CREATED SESSION-ID CWD TITLE)."
 
 (keymap-set codex-emash-usage-mode-map "g" #'codex-emash-usage)
 
-(defun codex-emash-reload-session (&optional _load-all)
-  "Reload the current session history while preserving the draft."
+(defun codex-emash-reload-session (&optional load-all)
+  "Reload the current session history while preserving the draft.
+With prefix argument LOAD-ALL (`C-u C-c C-r'), load all turns ignoring
+`emash-max-replay-turns'."
   (interactive "P")
   (when emash-agent-current (user-error "This review is managed by Emash delegation"))
   (unless (and codex-emash--session-id (codex-emash--live-p))
     (user-error "No connected Codex session"))
   (when emash-transcript--busy
     (user-error "Wait for the current Codex operation to finish"))
-  (setq emash-transcript--busy t emash-transcript--replaying t)
+  (setq emash-transcript--busy t
+        emash-transcript--replaying t
+        codex-emash--load-all (and load-all t))
   (let* ((fail (lambda (text)
-                 (setq emash-transcript--replaying nil)
+                 (setq emash-transcript--replaying nil
+                       codex-emash--load-all nil)
                  (emash-transcript-error text)))
          (refresh (lambda ()
                     (codex-emash--read-history

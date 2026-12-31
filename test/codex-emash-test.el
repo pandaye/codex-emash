@@ -239,4 +239,57 @@
               (should-not (emash-agent-task-result job)))
           (when-let* ((buf (emash-agent-task-buffer job))) (kill-buffer buf)))))))
 
+(ert-deftest codex-emash-replay-truncates-turns-and-huge-output ()
+  (require 'codex-emash)
+  (let ((emash-max-replay-turns 3)
+        (emash-max-tool-output-chars 400))
+    (with-temp-buffer
+      (codex-emash-mode)
+      (setq codex-emash--session-id "huge-sid")
+      (let* ((huge (make-string 50000 ?x))
+             (turns (cl-loop for i from 1 to 10 collect
+                             `((items . [((type . "userMessage")
+                                          (content . [((type . "text")
+                                                       (text . ,(format "Prompt-%d" i)))]))
+                                         ((type . "commandExecution")
+                                          (id . ,(format "cmd-%d" i))
+                                          (command . "cat big.log")
+                                          (status . "completed")
+                                          (aggregatedOutput . ,huge))
+                                         ((type . "agentMessage")
+                                          (id . ,(format "msg-%d" i))
+                                          (text . ,(format "Reply-%d" i)))])))))
+        (codex-emash--render-history '((name . "Huge session")) turns)
+        (let ((txt (buffer-string)))
+          (should (string-search "7 earlier turns hidden" txt))
+          (should-not (string-search "Prompt-1\n" txt))
+          (should-not (string-search "Prompt-7\n" txt))
+          (should (string-search "Prompt-8" txt))
+          (should (string-search "Prompt-10" txt))
+          ;; Huge 50KB output must be truncated in the fragment state too.
+          (emash-ui-set-fold "tool-cmd-10" nil)
+          (should (< (buffer-size) 5000))
+          (should (string-search "truncated" (buffer-string)))))
+      ;; Streaming outputDelta is capped and freed on item/completed.
+      (dotimes (_ 10)
+        (codex-emash--notification
+         `((method . "item/commandExecution/outputDelta")
+           (params (threadId . "huge-sid") (itemId . "noisy")
+                   (delta . ,(make-string 500 ?z))))))
+      (should (<= (gethash "noisy" codex-emash--item-delta-sizes) 800))
+      (codex-emash--notification
+       '((method . "item/completed")
+         (params (threadId . "huge-sid")
+                 (item (type . "commandExecution") (id . "noisy") (status . "completed")))))
+      (should-not (gethash "noisy" codex-emash--item-deltas))
+      (should-not (gethash "noisy" codex-emash--item-delta-sizes)))))
+
+(ert-deftest codex-emash-pagination-guard ()
+  (require 'codex-emash)
+  (should (codex-emash--valid-next-cursor-p "page-2" nil 0))
+  (should-not (codex-emash--valid-next-cursor-p nil nil 0))
+  (should-not (codex-emash--valid-next-cursor-p "" nil 0))
+  (should-not (codex-emash--valid-next-cursor-p "same" "same" 1))
+  (should-not (codex-emash--valid-next-cursor-p "next" "prev" codex-emash-max-rpc-pages)))
+
 ;;; codex-emash-test.el ends here
